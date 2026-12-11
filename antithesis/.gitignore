@@ -1,0 +1,7 @@
+# Local loop output goes to /tmp; keep build output and stray SDK files out.
+*.jsonl
+coverage/
+
+# Local go build output
+temporal/workload/cmd/driver/driver
+temporal/workload/cmd/client/client

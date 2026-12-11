@@ -1,0 +1,6 @@
+.git
+antithesis/temporal/workload
+antithesis/temporal/config
+**/*_test.go
+docs
+develop

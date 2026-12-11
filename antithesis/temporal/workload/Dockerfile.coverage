@@ -1,0 +1,17 @@
+# Local-coverage build of the client (Go -cover over the workload and the SDK). Build context: antithesis/temporal.
+FROM golang:1-trixie AS build
+ARG ANTITHESIS_SDK_VERSION=v0.9.0
+RUN go install github.com/antithesishq/antithesis-sdk-go/tools/antithesis-go-toolexec@${ANTITHESIS_SDK_VERSION}
+WORKDIR /src
+COPY workload/go.mod workload/go.sum ./
+RUN go mod download
+COPY workload/ .
+ENV CGO_ENABLED=1
+RUN ANTITHESIS_SKIP_COVERAGE=true go build -toolexec=antithesis-go-toolexec -cover -covermode=atomic \
+      -coverpkg=temporal-antithesis/workload/...,go.temporal.io/sdk/... -o /out/client ./cmd/client
+
+FROM debian:trixie-slim AS client
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl jq socat procps && \
+    rm -rf /var/lib/apt/lists/*
+COPY --from=build /out/client /usr/local/bin/
+CMD ["/usr/local/bin/client"]

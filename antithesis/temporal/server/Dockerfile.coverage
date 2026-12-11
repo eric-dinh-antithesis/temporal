@@ -1,0 +1,22 @@
+# Local-coverage build of the Temporal server (Go -cover). Build context: the repository root.
+FROM golang:1-trixie AS build
+WORKDIR /src
+COPY go.mod go.sum ./
+COPY common/testx/go.mod common/testx/go.sum* common/testx/
+RUN go mod download
+COPY . .
+RUN CGO_ENABLED=0 go build -o /out/temporal-sql-tool ./cmd/tools/sql && \
+    CGO_ENABLED=0 go build -o /out/tdbg ./cmd/tools/tdbg
+RUN --mount=type=cache,target=/root/.cache/go-build,id=temporal-antithesis-cover \
+    go build -cover -covermode=atomic -coverpkg=go.temporal.io/server/service/...,go.temporal.io/server/common/... \
+      -o /out/temporal-server ./cmd/server
+
+FROM debian:trixie-slim
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      ca-certificates curl jq postgresql-client procps iproute2 netcat-openbsd && \
+    rm -rf /var/lib/apt/lists/*
+COPY --from=build /out/ /usr/local/bin/
+COPY schema /etc/temporal/schema
+COPY antithesis/temporal/server/temporal.yaml antithesis/temporal/server/dynamicconfig.yaml /etc/temporal/
+COPY --chmod=755 antithesis/temporal/server/entrypoint.sh antithesis/temporal/server/setup.sh /usr/local/bin/
+CMD ["/usr/local/bin/entrypoint.sh"]

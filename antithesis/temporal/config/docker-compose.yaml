@@ -1,0 +1,191 @@
+# Temporal under Antithesis: Postgres, one-shot schema setup, a cluster with
+# each service in its own container, three client containers running the Go
+# SDK worker, and the driver. No restart policies: Antithesis restarts
+# killed containers itself.
+services:
+  postgres:
+    container_name: postgres
+    hostname: postgres
+    platform: linux/amd64
+    image: postgres:17-trixie
+    environment:
+      POSTGRES_USER: temporal
+      POSTGRES_PASSWORD: temporal
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "temporal"]
+      interval: 1s
+      timeout: 5s
+      retries: 120
+
+  temporal-setup:
+    container_name: temporal-setup
+    hostname: temporal-setup
+    platform: linux/amd64
+    build:
+      context: ../../..
+      dockerfile: antithesis/temporal/server/Dockerfile
+    image: temporal-antithesis-server:latest
+    command: ["/usr/local/bin/setup.sh"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  frontend1:
+    container_name: frontend1
+    hostname: frontend1
+    platform: linux/amd64
+    image: temporal-antithesis-server:latest
+    environment:
+      SERVICE: frontend
+    depends_on:
+      temporal-setup:
+        condition: service_completed_successfully
+    # The first server to start writes the cluster metadata; servers that
+    # start alongside it race on that write and can exit, so the rest wait.
+    healthcheck:
+      test: ["CMD-SHELL", "nc -z $$(getent hosts $$(hostname) | awk '{print $$1; exit}') 7233"]
+      interval: 1s
+      timeout: 2s
+      retries: 300
+    networks:
+      default:
+        aliases: [frontend]
+
+  frontend2:
+    container_name: frontend2
+    hostname: frontend2
+    platform: linux/amd64
+    image: temporal-antithesis-server:latest
+    environment:
+      SERVICE: frontend
+    depends_on:
+      temporal-setup:
+        condition: service_completed_successfully
+      frontend1:
+        condition: service_healthy
+    networks:
+      default:
+        aliases: [frontend]
+
+  history1:
+    container_name: history1
+    hostname: history1
+    platform: linux/amd64
+    image: temporal-antithesis-server:latest
+    environment:
+      SERVICE: history
+    depends_on:
+      temporal-setup:
+        condition: service_completed_successfully
+      frontend1:
+        condition: service_healthy
+
+  history2:
+    container_name: history2
+    hostname: history2
+    platform: linux/amd64
+    image: temporal-antithesis-server:latest
+    environment:
+      SERVICE: history
+    depends_on:
+      temporal-setup:
+        condition: service_completed_successfully
+      frontend1:
+        condition: service_healthy
+
+  history3:
+    container_name: history3
+    hostname: history3
+    platform: linux/amd64
+    image: temporal-antithesis-server:latest
+    environment:
+      SERVICE: history
+    depends_on:
+      temporal-setup:
+        condition: service_completed_successfully
+      frontend1:
+        condition: service_healthy
+
+  matching1:
+    container_name: matching1
+    hostname: matching1
+    platform: linux/amd64
+    image: temporal-antithesis-server:latest
+    environment:
+      SERVICE: matching
+    depends_on:
+      temporal-setup:
+        condition: service_completed_successfully
+      frontend1:
+        condition: service_healthy
+
+  matching2:
+    container_name: matching2
+    hostname: matching2
+    platform: linux/amd64
+    image: temporal-antithesis-server:latest
+    environment:
+      SERVICE: matching
+    depends_on:
+      temporal-setup:
+        condition: service_completed_successfully
+      frontend1:
+        condition: service_healthy
+
+  worker1:
+    container_name: worker1
+    hostname: worker1
+    platform: linux/amd64
+    image: temporal-antithesis-server:latest
+    environment:
+      SERVICE: worker
+    depends_on:
+      temporal-setup:
+        condition: service_completed_successfully
+      frontend1:
+        condition: service_healthy
+
+  client1:
+    container_name: client1
+    hostname: client1
+    platform: linux/amd64
+    build:
+      context: ..
+      dockerfile: workload/Dockerfile
+      target: client
+    image: temporal-antithesis-client:latest
+    environment:
+      TEMPORAL_ADDRESS: dns:///frontend:7233
+      CLIENT_PORT: "7000"
+
+  client2:
+    container_name: client2
+    hostname: client2
+    platform: linux/amd64
+    image: temporal-antithesis-client:latest
+    environment:
+      TEMPORAL_ADDRESS: dns:///frontend:7233
+      CLIENT_PORT: "7000"
+
+  client3:
+    container_name: client3
+    hostname: client3
+    platform: linux/amd64
+    image: temporal-antithesis-client:latest
+    environment:
+      TEMPORAL_ADDRESS: dns:///frontend:7233
+      CLIENT_PORT: "7000"
+
+  driver:
+    container_name: driver
+    hostname: driver
+    platform: linux/amd64
+    build:
+      context: ..
+      dockerfile: workload/Dockerfile
+      target: driver
+    image: temporal-antithesis-driver:latest
+    environment:
+      TEMPORAL_ADDRESS: dns:///frontend:7233
+      CLIENTS: client1,client2,client3
+      CLIENT_PORT: "7000"

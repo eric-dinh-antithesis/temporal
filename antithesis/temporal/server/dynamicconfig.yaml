@@ -1,0 +1,4 @@
+# Eager workflow start lets the driver exercise the start path where the
+# frontend hands the first workflow task straight back to the caller's worker.
+system.enableEagerWorkflowStart:
+  - value: true

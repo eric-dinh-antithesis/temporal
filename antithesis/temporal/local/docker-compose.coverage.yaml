@@ -1,0 +1,38 @@
+# Local loop only (scripts/local.sh): coverage builds of the server and
+# clients, and SDK output files. Kept out of config/ so it never reaches the
+# config image. Paths resolve against config/, the project directory.
+x-server-cov: &server-cov
+  image: temporal-antithesis-server-cov:latest
+  volumes: [coverage:/coverage]
+  command: ["sh", "-c", "mkdir -p $$GOCOVERDIR && exec /usr/local/bin/entrypoint.sh"]
+x-client-cov: &client-cov
+  image: temporal-antithesis-client-cov:latest
+  volumes: [coverage:/coverage]
+  command: ["sh", "-c", "mkdir -p $$GOCOVERDIR && exec /usr/local/bin/client"]
+services:
+  temporal-setup:
+    build:
+      context: ../../..
+      dockerfile: antithesis/temporal/server/Dockerfile.coverage
+    image: temporal-antithesis-server-cov:latest
+  frontend1: { <<: *server-cov, environment: { SERVICE: frontend, GOCOVERDIR: /coverage/frontend1 } }
+  frontend2: { <<: *server-cov, environment: { SERVICE: frontend, GOCOVERDIR: /coverage/frontend2 } }
+  history1: { <<: *server-cov, environment: { SERVICE: history, GOCOVERDIR: /coverage/history1 } }
+  history2: { <<: *server-cov, environment: { SERVICE: history, GOCOVERDIR: /coverage/history2 } }
+  history3: { <<: *server-cov, environment: { SERVICE: history, GOCOVERDIR: /coverage/history3 } }
+  matching1: { <<: *server-cov, environment: { SERVICE: matching, GOCOVERDIR: /coverage/matching1 } }
+  matching2: { <<: *server-cov, environment: { SERVICE: matching, GOCOVERDIR: /coverage/matching2 } }
+  worker1: { <<: *server-cov, environment: { SERVICE: worker, GOCOVERDIR: /coverage/worker1 } }
+  client1:
+    <<: *client-cov
+    build:
+      context: ..
+      dockerfile: workload/Dockerfile.coverage
+    environment: { GOCOVERDIR: /coverage/client1, ANTITHESIS_SDK_LOCAL_OUTPUT: /coverage/client1/sdk.jsonl }
+  client2: { <<: *client-cov, environment: { GOCOVERDIR: /coverage/client2, ANTITHESIS_SDK_LOCAL_OUTPUT: /coverage/client2/sdk.jsonl } }
+  client3: { <<: *client-cov, environment: { GOCOVERDIR: /coverage/client3, ANTITHESIS_SDK_LOCAL_OUTPUT: /coverage/client3/sdk.jsonl } }
+  driver:
+    environment:
+      ANTITHESIS_SDK_LOCAL_OUTPUT: /tmp/sdk.jsonl
+volumes:
+  coverage:
