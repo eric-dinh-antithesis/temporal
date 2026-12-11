@@ -21,9 +21,13 @@ faults.
 
 **No workflow was lost.** Workflows **do get stuck**, for 40+ minutes with
 the database healthy. Two compounding defects cause it, both already reported
-upstream in some form (issues A and B). Issue C (stale reads from a history
-host that lost its shard) is a consequence of the same membership divergence.
-I found no existing report of it.
+upstream in some form (issues A and B). Issue C is separate and, as far as I
+could find, unreported. A history host that lost a shard without noticing
+reuses its old shard context when the ring hands the shard back, and serves
+reads from a cache that predates the other host's writes, so a COMPLETED
+workflow reads as RUNNING. Ring churn triggers it, and B's divergence
+prolongs it. It is reproduced locally by
+`temporal/scripts/repro-zombie-shard.sh`.
 
 All exploration assertions passed in the main run: unknown start, signal,
 cancel and terminate outcomes, client restarts, lost activity attempts,
@@ -164,49 +168,112 @@ during an outage, and confirms the split outlasts the heartbeat recovery by
 
 ---
 
-# C. History serves reads from a shard it no longer owns, so a completed workflow reads as running
+# C. A history host keeps a shard context it lost to a newer range and serves stale reads from it when the ring routes the shard back
 
 `a completed workflow's history holds its completion event`
 
-While frontends disagree about ring membership (issue B), they route the same
-shard to different history hosts. A host that has lost the shard in the
-database (`shards.range_id` moved on) keeps serving **reads** from its cached
-mutable state. Writes are fenced by range_id; reads are not. At wf-178's
-moment, the same workflow read two ways:
+A history host decides shard ownership from its **ring view only**
+(`shard/controller_impl.go` `acquireShards` → `ownership.verifyOwnership`).
+It checks the database lease (`AssertOwnership`, range_id) only in the startup
+readiness check, during lingering, and in `clockConsistencyCheck` for task
+tokens with newer vector clocks. **Reads never check it.**
+`GetMutableStateWithConsistencyCheck` reloads from the database only when the
+*caller* presents a newer version-history item or transition, which a first
+read (Describe, a close-event history read) does not.
 
-| Path | Its ring's history hosts | Mutable state served | Database |
-| --- | --- | --- | --- |
-| via frontend1 | only history3 | **RUNNING, nextEventId 22** | COMPLETED, 24 |
-| via frontend2 | history1, history2 | COMPLETED, 24 | COMPLETED, 24 |
+So:
 
-A client's Describe (via frontend2) said COMPLETED. Its next
-`GetWorkflowExecutionHistory` with the close-event filter (via frontend1)
-returned an **empty history**, because the history API returns no events for a
-close-only, non-waiting read of a running workflow
-(`service/history/api/getworkflowexecutionhistory/api.go`). Clients can see a
-workflow go backwards, COMPLETED then RUNNING. A `run.Get` long-poll routed to
-the stale host waits for a notification that never comes there. The window
-lasts as long as the ring views differ: 20–40 s in one branch, and issue B
-shows divergence can last 40+ minutes.
+1. Host A loads shard S (range r) and caches workflow W.
+2. Ring churn moves S to host B, which bumps the range to r+1 (or more) and
+   writes W, here completing it. A did not write to S meanwhile, so A never
+   sees `ShardOwnershipLost`, and its shard context stays `IsValid()`.
+3. The ring moves S back to A. `getOrCreateShardContext` finds the old, still
+   "valid" context and reuses it. A's cache key includes that context's owner
+   UUID, so the **pre-loss cache** is served.
+4. Reads through A return W as it was before B's writes: RUNNING, an older
+   nextEventId, and an empty close-event history. This lasts until A's next
+   write to S (for example, a queue-state update) hits the range fence and
+   closes the zombie context.
 
-The run hit this 51 times (wf-176, wf-178, wf-201, wf-219, …) and shakedown 2
-once (wf-36, where history1 had reacquired the shard yet its cache still held
-the pre-completion state).
+**Evidence (multiverse debugging session
+`5a117a7162c2952a2890ea828279f0d0-68-0` on shakedown 2, at wf-36's failure
+moment `2646138287802068347` @ 142.14):**
+
+- Database: shard 8 `range_id` 9, owner string
+  `10.89.0.22:7234-13-…` (history1).
+- `tdbg history-host describe` through **both** frontends routed shard 8 to
+  **history3 (10.89.0.31)**. history3's loaded shards were `[8,1,5,6]`;
+  history1's were `[7,2]`.
+- Three consecutive Describes of wf-36 via frontend1: cache **RUNNING,
+  nextEventId 13**, then COMPLETED/17, then COMPLETED/17. The database had
+  COMPLETED/17 throughout, with history events 13–16 present. history3
+  answered from its old cache once, then noticed and reloaded.
+- The log shows history1 at range 7 failing a write at 139.26 with "Failed to
+  lock shard. Previous range ID: 7; new range ID: 8". history3 had taken
+  shard 8 at range 8 and cached wf-36 then. history1 later retook it at
+  range 9 and legitimately completed wf-36. When the ring handed shard 8 back
+  to history3, its range-8 context was still considered valid.
+- In the main run, the same shape occurred via the persistent ring
+  divergence of issue B. frontend1's ring routed shard 4 to history3, which
+  served RUNNING/22 while the database had COMPLETED/24.
+
+Clients can observe a workflow go backwards (COMPLETED → RUNNING), and a
+`run.Get` long-poll routed to the zombie context waits for a completion it
+will never see there.
+
+## Reproduction
+
+`antithesis/temporal/scripts/repro-zombie-shard.sh` (needs Docker; builds
+this harness's images). It starts a workflow that waits for one signal, reads
+it so its shard owner A caches it, then `docker pause`s A until the ring moves
+the shard to B. It signals the workflow so B completes it, unpauses A, and
+reads the workflow as soon as the shard routes back to A. It reproduced in 2
+of 2 runs that got past setup (a third aborted before the pause):
+
+```
+[21:03:15] zombie-1797022814 is on shard 6, owned by history3 (172.18.0.12); cache now: RUNNING nextEventId 5
+[21:03:15] pausing history3
+[21:03:30] shard 6 moved to 172.18.0.8; signalling zombie-1797022814
+[21:03:56] completed on 172.18.0.8: cache COMPLETED 10, db COMPLETED 10
+[21:03:56] unpausing history3
+[21:03:56] shard 6 routes to history3 again
+[21:03:56] read 1: cache RUNNING nextEventId 5   db COMPLETED nextEventId 10   <- stale
+[21:03:58] read 2: cache COMPLETED nextEventId 10 db COMPLETED nextEventId 10
+```
+
+("cache" is the mutable state served by the host the frontend routes to;
+"db" is the persisted row, both from `tdbg workflow describe`.) The zombie
+context heals within about 2 s locally, as soon as history3's next write to
+the shard hits the range fence. Under sustained ring divergence (issue B) it
+lasted much longer in Antithesis.
 
 ## Details
 
-* Antithesis run: [`ae6544f20f9a45d759c5c6bd51171bd4-68-0`](https://honey-whale.antithesis.com/run?run_id=ae6544f20f9a45d759c5c6bd51171bd4-68-0)
-* Input hash: `7331651344434245095`
-* vtime: `206.18`
+* Antithesis run: [`ae3a2cb2b31ffcacb8001ba0e0166708-68-0`](https://honey-whale.antithesis.com/run?run_id=ae3a2cb2b31ffcacb8001ba0e0166708-68-0)
+* Input hash: `2646138287802068347`
+* vtime: `142.14`
 * Version: `16fab0b0b`
-* Also: run `ae3a2cb2b31ffcacb8001ba0e0166708-68-0`, hash `2646138287802068347`, vtime `142.14`
+* Also main run [`ae6544f20f9a45d759c5c6bd51171bd4-68-0`](https://honey-whale.antithesis.com/run?run_id=ae6544f20f9a45d759c5c6bd51171bd4-68-0), hash `7331651344434245095`, vtime `206.18` (51 occurrences)
 
 **Known status.** Searched temporalio/temporal issues (stale read, shard
-ownership, close event, membership divergence). I found no match.
+ownership, zombie shard, close event, membership divergence). I found no
+match.
+
+**Where to look.** Re-validate the range lease when a shard returns to a host,
+or whenever ring ownership changes for a shard already loaded. Or treat an
+ownership flip as invalidating the old context, so `getOrCreateShardContext`
+never reuses a context that may have been superseded.
 
 ---
 
 ## Not Temporal bugs
+
+- **Harness caveat found while debugging:** 8 server processes × (20 + 5)
+  connections can exceed Postgres's default `max_connections` (100). Late in
+  shakedown 2, `psql` got `FATAL: sorry, too many clients already`. Temporal
+  retries, but some requests may have failed or slowed for this reason rather
+  than because of faults. Lower `maxConns` or raise `max_connections` before
+  the next run.
 
 - **`a request never finds a workflow missing while it must still be running`**
   (wf-244 @ 496.4) is a workload false positive. Signal 1 had arrived with an
@@ -234,13 +301,12 @@ Budget raised from 200 to 300 compute hours during the task.
 | `cab05d01f976cae4eb23dacdcc56239c-68-0` | debugging session (issue C, shakedown 2) | 6.7 |
 | `ae6544f20f9a45d759c5c6bd51171bd4-68-0` | **main run**, 120 h budget, cancelled at 2h14m to finish triage | ≈107 (not yet in usage report) |
 | `60f0e48e2826c3e57c4ac2d73bf46ad0-68-0` | multiverse debugging session (issues A/B) | ≈55 (not yet in usage report) |
+| `5a117a7162c2952a2890ea828279f0d0-68-0` | multiverse debugging session (issue C), cancelled early | ≈30 (not yet in usage report) |
 
-Total ≈205 of 300.
+Total ≈235 of 300.
 
 ## Suggested next steps
 
-- Root-cause issue C further: why a host that lost a shard keeps serving it.
-  Does the shard controller only learn of lost ownership on a write?
 - Rerun the workload with the `postgres12_pgx` plugin, which closes stuck
   sockets on cancel, to separate issue A's driver part from its missing
   deadlines.
